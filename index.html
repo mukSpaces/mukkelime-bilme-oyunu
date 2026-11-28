@@ -204,6 +204,14 @@ body.urgent::after{content:"";position:fixed;inset:0;pointer-events:none;box-sha
 .confetti{position:fixed;inset:0;pointer-events:none;overflow:hidden;z-index:12}.confetti i{position:absolute;top:-20px;width:10px;height:16px;border-radius:2px;animation:fall 3.4s linear infinite}
 .confetti svg{position:absolute;top:-30px;width:18px;height:18px;fill:var(--B);animation:fall 4s linear infinite}
 
+/* Tur sonu düzenleme şeridi + mikrofon ayar ölçeri */
+.evs{display:grid;grid-template-columns:minmax(0,1fr);gap:8px}.ev{display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:14px;background:rgba(0,0,0,.2);border-left:4px solid var(--ln)}
+.ev.ok{border-color:var(--ok)}.ev.taboo{border-color:var(--bad)}.ev.pass{border-color:var(--pass)}.ev.void{border-color:#6b8a93;opacity:.6}.ev.void .evw b{text-decoration:line-through}
+.evw{flex:1;min-width:0}.evw b{display:block;font-size:16px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.evw small{font-size:12px}
+.seg{display:flex;gap:4px}.seg button{width:40px;height:40px;border-radius:12px;border:1px solid var(--ln);background:var(--sf);color:var(--tx);font:inherit;font-size:16px;font-weight:900;cursor:pointer;padding:0}
+.seg button.on.ok{background:var(--ok);color:#06291a}.seg button.on.taboo{background:var(--bad);color:#fff}.seg button.on.pass{background:var(--pass);color:#05263a}.seg button.on.void{background:#6b8a93;color:#fff}
+.lvl{height:12px;border-radius:8px;background:var(--sf2);overflow:hidden}.lvl i{display:block;height:100%;width:0;background:#4f7c88;transition:width .1s}.lvl i.hot{background:var(--A)}
+#flash.amb{background:var(--warn);color:#3a1800;font-size:17px}
 /* 10) MODAL + BİLDİRİM */
 #modal{position:fixed;inset:0;z-index:60;display:none;align-items:flex-end;justify-content:center;background:rgba(2,12,18,.72);backdrop-filter:blur(3px)}
 #modal.show{display:flex;animation:fadeIn .18s ease-out}
@@ -608,14 +616,18 @@ function checkGuess(text, card) {
 const meaningful = t => fold(t).replace(/\s/g, '').length >= 3;
 
 /* ---------- Oyun motoru (host cihazında çalışır) ---------- */
-let G = null; const VS = {};
+let G = null; const VS = {}; const ARB = { list: [], t0: 0, done: {} };
+const DONE_TTL = 3000;   // aynı olayın gecikmeli 2. sinyali bu sürede yok sayılır (geri alma sonrası dahil)
+/* Çakışma anahtarı: (turId + olayTürü + normalizeKelime) + kart */
+const ckey = (kind, word) => G.turnNo + '|' + fold(G.cur.card.w) + '|' + kind + '|' + fold(word);
+const recentDone = ck => ARB.done[ck] && NOW() - ARB.done[ck] < DONE_TTL;
 /* Kelime geçmişi: tarayıcıda kalıcı (net.js localStorage ile değiştirir); testte bellekte tutulur */
 function memHist() { const s = new Set(); return { has: k => s.has(k), add: k => { s.add(k); }, del: k => { s.delete(k); }, delMany: ks => ks.forEach(k => s.delete(k)), clear: () => s.clear(), size: () => s.size }; }
 const ENG = { emit: () => {}, save: () => {}, now: () => Date.now(), hist: memHist() };
 const hkey = w => fold(w);
 const NOW = () => ENG.now();
 const shuffle = a => { a = a.slice(); for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
-const DEFAULTS = () => ({ duration: 90, mode: 'score', target: 15, rounds: 3, passLimit: 3, passPenalty: 0, tabooPenalty: 1, voice: true, oppSee: false, cats: Object.keys(CAT_RAW) });
+const DEFAULTS = () => ({ duration: 90, mode: 'score', target: 15, rounds: 3, passLimit: 3, passPenalty: 0, tabooPenalty: 1, voice: true, oppSee: false, tabooVoice: true, arb: true, arbMs: 400, arbDb: 3, cats: Object.keys(CAT_RAW) });
 
 function newGame(code, pid, custom) {
   return { code, hostPid: pid, phase: 'lobby', players: {}, settings: DEFAULTS(), teamNames: ['A Takımı', 'B Takımı'], scores: [0, 0], turnNo: 0, tc: [0, 0], cur: null, summary: null, queue: [], seen: [], custom: custom || [], stats: {}, flashN: 0, flash: null, lastAct: 0, created: NOW() };
@@ -692,8 +704,23 @@ function endTurn() {
   if (G.stats[c.describer]) G.stats[c.describer].turns++;
   G.turnNo++;
   const complete = G.turnNo % 2 === 0;
-  G.summary = { team: c.team, describer: c.describer, pts: c.pts, n: c.n, log: c.log.map(e => ({ w: e.w, r: e.r, d: e.d })), final: complete && endCond() };
+  G.summary = mkSummary(c); ARB.list = [];
   c.running = false; G.phase = 'summary';
+}
+function mkSummary(c) {
+  const complete = G.turnNo % 2 === 0;
+  return { team: c.team, describer: c.describer, pts: c.pts, n: c.n, log: c.log.map((e, i) => ({ i, w: e.w, r: e.r, d: e.d, src: e.src || '', ed: !!e.edited, sus: !!e.sus, alt: e.alt || '' })), final: complete && endCond() };
+}
+/* TUR SONU DÜZENLEME: bir olayın türünü değiştir (ok/taboo/pass/void). Puan, sayaç, istatistik anında düzelir. */
+function editEvent(i, to) {
+  const c = G.cur, s = G.settings, e = c && c.log[i];
+  if (G.phase !== 'summary' || !e || !['ok', 'taboo', 'pass', 'void'].includes(to) || e.r === to) return false;
+  const dOf = k => k === 'ok' ? 1 : k === 'taboo' ? -s.tabooPenalty : k === 'pass' ? -s.passPenalty : 0;
+  const old = e.r, nd = dOf(to), od = e.d, st = G.stats[c.describer], by = e.by && e.by !== c.describer ? G.stats[e.by] : null;
+  if (old !== 'void') { c.n[old]--; if (st) st[old]--; if (old === 'ok' && by) by.guess--; if (old === 'pass') c.passes--; }
+  if (to !== 'void') { c.n[to]++; if (st) st[to]++; if (to === 'ok' && by) by.guess++; if (to === 'pass') c.passes++; }
+  c.pts += nd - od; G.scores[c.team] += nd - od; e.r = to; e.d = nd; e.edited = true; e.sus = false;
+  G.summary = mkSummary(c); return true;
 }
 function nextTurn() { if (G.summary && G.summary.final) { G.phase = 'end'; } else startPrep(); }
 
@@ -712,19 +739,82 @@ function applyAct(kind, by, matched, src) {
   const st = G.stats[c.describer]; if (st) st[kind]++;
   if (kind === 'ok' && by && by !== c.describer && G.stats[by]) G.stats[by].guess++;
   flash(kind, kind === 'taboo' ? (matched || '') : (kind === 'ok' ? card.w : ''), src);
-  c.card = draw(); G.lastAct = NOW();
+  c.card = draw(); G.lastAct = NOW(); ARB.list = [];
   Object.values(VS).forEach(v => { v.base = v.seen; v.pend = null; });
   return true;
 }
 function undo() {
   if (!canAct()) return false;
-  const c = G.cur; const e = c.log.pop(); if (!e) return false;
+  const c = G.cur; const e = c.log.pop(); if (!e) return false;           // alt sınır: boş geçmişte geri alma yok
+  if (e.ck) ARB.done[e.ck] = NOW();                                          // gecikmeli ikinci cihaz sinyali olayı diriltmesin
+  if (e.nocard) { flash('undo', '', 'manual'); G.lastAct = NOW(); ARB.list = []; return true; }   // şüpheli kayıt: kart/puan yok
   c.pts -= e.d; G.scores[c.team] -= e.d; c.n[e.r]--; if (e.r === 'pass') c.passes--;
   const st = G.stats[c.describer]; if (st) st[e.r]--;
   if (e.r === 'ok' && e.by && e.by !== c.describer && G.stats[e.by]) G.stats[e.by].guess--;
   ENG.hist.del(hkey(c.card.w)); G.queue.unshift(c.card); G.seen.pop(); c.card = e.card;
-  flash('undo', '', 'manual'); G.lastAct = NOW();
+  flash('undo', '', 'manual'); G.lastAct = NOW(); ARB.list = [];
   return true;
+}
+/* ---------- SES KURALLARI: hangi rol neyi arar? ----------
+   d anlatıcı  → yasaklıları (ve hedef kelimeyi) arar            [ayar: tabooVoice]
+   r hakem     → yasaklıları arar                                 [ayar: tabooVoice]
+   g tahminci  → hedef kelimeyi arar; yasaklıyı sadece "tanık" olarak duyar
+                 (kendisi söylediyse anlatıcıya ceza yazılmasın diye karşılaştırmada kullanılır)
+   o rakip     → hiçbir şey                                        */
+function voiceRules(role) {
+  const tv = G.settings.tabooVoice;
+  return { taboo: (role === 'd' || role === 'r') && tv, guess: role === 'g', witness: role === 'g' && tv && G.settings.arb };
+}
+/* İki telefon karşılaştırması bu cihaz için devrede mi? (bu cihaz + en az bir takım arkadaşı/anlatıcı ölçülmüş olmalı) */
+function arbOn(pid) {
+  if (!G.settings.arb || !G.cur) return false; const now = NOW(), c = G.cur;
+  const fresh = id => VS[id] && VS[id].calAt && now - VS[id].calAt < 60000;
+  if (!fresh(pid)) return false;
+  return Object.keys(G.players).some(id => { const p = G.players[id]; return id !== pid && p.conn && p.team !== 2 && (id === c.describer || p.team === c.team) && fresh(id); });
+}
+function settleVoice() { Object.values(VS).forEach(v => { v.base = v.seen; v.pend = null; }); ARB.list = []; G.lastAct = NOW(); }
+/* Karar uygulama. Kırpılmış (q=0) sinyalle SERT CEZA yazılmaz → "şüpheli" kayıt (tur sonunda tek dokunuşla düzeltilir). */
+function suspect(x, why) {
+  const c = G.cur;
+  c.log.push({ w: x.word, r: 'void', d: 0, by: x.pid, src: 'voice', sus: true, alt: x.kind, nocard: true, card: c.card, ck: x.ck });
+  ARB.done[x.ck] = NOW(); flash('amb', why + ' — şüpheli işaretlendi', 'voice'); settleVoice(); return true;
+}
+function commitVoice(x) {
+  if (x.kind === 'taboo' && x.q === 0) return suspect(x, 'sinyal bozuk (kırpılma)');
+  const ok = applyAct(x.kind, x.pid, x.kind === 'taboo' ? x.word : null, 'voice');
+  if (ok) { const l = G.cur.log[G.cur.log.length - 1]; if (l) l.ck = x.ck; ARB.done[x.ck] = NOW(); }
+  return ok;
+}
+/* Çakışma penceresi bitince: aynı olayı tek karara indir.
+   effectiveScore = rel (referansa göre dB; elde/masada katsayısı + gürültü tabanı eşiği cihazda uygulanmış).
+   - Aynı yönde birden çok cihaz → tek işlem. - Kırpılmış sinyal, temiz sinyal varken devre dışı kalır.
+   - Çelişki (anlatıcı "yasaklı" vs tahminci "doğru"/tanık) → temiz ve daha yakın duyan konuşmacıdır;
+     fark < arbDb veya hepsi kırpılmış/ölçüsüz ise SERT karar yok, "şüpheli" kayıt. */
+function arbResolve(force) {
+  if (!ARB.list.length) return false;
+  const now = NOW(); if (!force && now - ARB.t0 < G.settings.arbMs) return false;
+  const list = ARB.list; ARB.list = [];
+  if (!canAct()) return false;
+  const groups = { olay: list };   // tek pencere = tek olay (kök eşleşmesi nedeniyle 'kale' ≈ 'kaleci' gibi farklı eşleşmeler aynı olaydır)
+  for (const k in groups) {
+    const grp = groups[k]; if (grp.length === 1 && grp[0].witness) continue;   // tek başına tanık: sessizce yok say
+    const margin = G.settings.arbDb, clean = grp.filter(x => x.q !== 0), dirty = grp.filter(x => x.q === 0);
+    const conflict = grp.some(x => x.witness) || (grp.some(x => x.kind === 'ok') && grp.some(x => x.kind === 'taboo'));
+    const sus = why => { const x = grp.find(y => y.kind === 'taboo' && !y.witness) || grp[0]; grp.forEach(y => ARB.done[y.ck] = now); return suspect(x, why); };
+    const byRel = clean.filter(x => x.rel != null).sort((a, b) => b.rel - a.rel);
+    let win = byRel[0] || clean[0] || grp[0];
+    if (conflict) {
+      if (!clean.length) return sus('tüm sinyaller bozuk');
+      if (clean.length >= 2 && byRel.length < clean.length) return sus('ölçüm eksik');
+      if (byRel.length >= 2 && byRel[0].rel - byRel[1].rel < margin) return sus('ses farkı küçük');
+      if (clean.length === 1 && grp.length > 1 && clean[0].rel == null && dirty.every(x => x.rel == null)) return sus('ölçüm eksik');
+      if (byRel[0] && dirty.some(d => d.rel != null && d.rel - byRel[0].rel >= margin)) return sus('daha yakın ses bozuk');
+      if (win.witness) { grp.forEach(y => ARB.done[y.ck] = now); flash('amb', 'tahminci söyledi, sayılmadı', 'voice'); settleVoice(); return true; }
+    } else if (win.witness) continue;
+    grp.forEach(y => { if (y !== win) ARB.done[y.ck] = now; });
+    return commitVoice(win);
+  }
+  return false;
 }
 /* Sesli veri: doğrulama katmanı */
 function onHeard(pid, m) {
@@ -732,7 +822,10 @@ function onHeard(pid, m) {
   const now = NOW(); if (now < c.startAt || now > c.endsAt) return false;
   const p = G.players[pid]; if (!p) return false;
   const role = pid === c.describer ? 'd' : (p.team === 2 ? 'r' : (p.team === c.team ? 'g' : 'o')); if (role === 'o') return false;
+  const rules = voiceRules(role); if (!rules.taboo && !rules.guess) return false;
+  arbResolve();
   const st = VS[pid] || (VS[pid] = {});
+  if (m.cal) st.calAt = now;
   const full = String(m.text || '').slice(0, 300);
   let text = full;
   if (st.base && st.base.key === m.key) text = full.slice(Math.min(st.base.len, full.length));
@@ -740,18 +833,24 @@ function onHeard(pid, m) {
   if (now - G.lastAct < 900) return false;                 // art arda tetiklemeyi engelle
   if (!meaningful(text)) return false;                     // çok kısa/anlamsız ses
   if (m.final && m.conf > 0 && m.conf < 0.45) return false; // düşük güven
-  let matched = null;
-  if (role === 'd' || role === 'r') matched = checkTaboo(text, c.card);
-  else if (checkGuess(text, c.card)) matched = c.card.w;
+  let matched = null, kind = null, witness = false;
+  if (rules.taboo) { matched = checkTaboo(text, c.card); kind = 'taboo'; }
+  else if (checkGuess(text, c.card)) { matched = c.card.w; kind = 'ok'; }
+  else if (rules.witness) { const w = checkTaboo(text, c.card); if (w && fold(w) !== fold(c.card.w)) { matched = w; kind = 'taboo'; witness = true; } }
   if (!matched) { st.pend = null; return false; }
-  const sig = (role === 'g' ? 'g' : 't') + ':' + fold(matched);
+  const sig = (witness ? 'w' : kind === 'ok' ? 'g' : 't') + ':' + fold(matched);
   const needFinal = fold(matched).length < 4;
   if (!m.final) {
     if (needFinal) return false;                           // kısa kelimelerde sadece kesinleşmiş sonuç
     if (!(st.pend && st.pend.sig === sig && now - st.pend.t < 2500)) { st.pend = { sig, t: now }; return false; } // art arda 2 ara sonuç
   }
   st.pend = null; st.base = { key: m.key, len: full.length };
-  return applyAct(role === 'g' ? 'ok' : 'taboo', pid, role === 'g' ? null : matched, 'voice');
+  const ck = ckey(kind, matched); if (recentDone(ck)) return false;     // gecikmeli ikinci sinyal / geri alınan olay
+  const q = m.q === 0 ? 0 : 1;
+  if (!arbOn(pid)) return witness ? false : commitVoice({ pid, kind, word: matched, ck, q });
+  ARB.list.push({ pid, role, kind, word: matched, ck, q, key: fold(matched), witness, rel: typeof m.lv === 'number' && isFinite(m.lv) ? m.lv : null, t: now });
+  if (ARB.list.length === 1) { ARB.t0 = now; ENG.later && ENG.later(G.settings.arbMs); }
+  return false;
 }
 
 function viewFor(pid) {
@@ -787,6 +886,10 @@ function setSetting(k, v) {
   else if (k === 'tabooPenalty') s.tabooPenalty = num(v, 0, 3);
   else if (k === 'voice') s.voice = !!v;
   else if (k === 'oppSee') s.oppSee = !!v;
+  else if (k === 'tabooVoice') s.tabooVoice = !!v;
+  else if (k === 'arb') s.arb = !!v;
+  else if (k === 'arbMs') s.arbMs = num(v, 150, 1000);
+  else if (k === 'arbDb') s.arbDb = num(v, 1, 10);
   else if (k === 'cat') { const i = s.cats.indexOf(v); if (i >= 0) { if (s.cats.length > 1 || G.custom.length) s.cats.splice(i, 1); } else if (CAT_RAW[v]) s.cats.push(v); }
 }
 function handle(pid, m) {
@@ -820,6 +923,8 @@ function handle(pid, m) {
       if (m.k === 'undo') undo(); else applyAct(m.k, pid, null, 'manual'); break; }
     case 'next': if (G.phase === 'summary' && (isHost || (c && pid === c.describer))) nextTurn(); break;
     case 'heard': if (!onHeard(pid, m)) return; break;
+    case 'cal': { const st = VS[pid] || (VS[pid] = {}); st.calAt = NOW(); return; }
+    case 'editEvent': { const pl = G.players[pid]; if (G.phase === 'summary' && c && (isHost || pid === c.describer || (pl && pl.team === 2))) editEvent(+m.i, m.to); break; }
     case 'restart': if (isHost) { G.phase = 'lobby'; G.cur = null; G.summary = null; G.scores = [0, 0]; G.turnNo = 0; G.tc = [0, 0]; G.queue = []; G.seen = []; } break;
     case 'leave': if (p && !isHost) { if (G.phase === 'lobby') delete G.players[pid]; else { p.conn = false; if (G.phase === 'prep' && G.cur && G.cur.describer === pid) { const t = G.cur.team; G.tc[t]--; const d = pickDescriber(t); if (d) G.cur.describer = d; } } } break;
   }
@@ -828,6 +933,7 @@ function handle(pid, m) {
 function tick() {
   if (!G) return; const now = NOW(); let ch = false;
   if (G.phase === 'turn' && G.cur && G.cur.running && now >= G.cur.endsAt) { endTurn(); ch = true; }
+  else if (arbResolve()) ch = true;
   Object.values(G.players).forEach(p => { if (p.id !== G.hostPid && p.conn && now - p.last > 12000) { p.conn = false; ch = true; } });
   if (ch) broadcast();
 }
@@ -866,6 +972,7 @@ function send(m) {
   if (isHostMode()) { handle(ME.pid, m); return; }
   if (hconn && hconn.open) { try { hconn.send(m); } catch (e) {} }
 }
+ENG.later = ms => setTimeout(() => { try { tick(); } catch (e) {} }, ms + 15);   // çakışma penceresi bitince karar
 ENG.emit = (pid, view) => {
   if (pid === ME.pid) { onState(view); return; }
   const c = CONNS[pid]; if (c && c.open) { try { c.send({ t: 'state', v: view }); } catch (e) {} }
@@ -957,6 +1064,7 @@ const Voice = {
   start() {
     if (!SR) { Voice.err = 'Bu tarayıcı ses tanımayı desteklemiyor. Tuşlarla oynayın.'; render(); return; }
     Voice.on = true; Voice.err = ''; Voice.boot(); render();
+    if (Lvl.cfg.gate) setTimeout(() => Lvl.start(), 600);   // seviye akışı tek sefer, tanıma başladıktan sonra
   },
   boot() {
     try { if (Voice.rec) Voice.rec.abort(); } catch (e) {}
@@ -966,15 +1074,20 @@ const Voice = {
       for (let i = e.resultIndex; i < e.results.length; i++) {
         const res = e.results[i], a = res[0]; if (!a) continue;
         Voice.last = a.transcript; const el = document.getElementById('heard'); if (el) el.textContent = '“' + a.transcript + '”'; micActivity();
-        if (V && V.phase === 'turn' && V.cur && V.cur.running && V.settings.voice && (V.role === 'describer' || V.role === 'guesser'))
-          send({ t: 'heard', text: a.transcript, final: res.isFinal, conf: a.confidence || 0, key: Voice.sid + ':' + i });
+        /* Rol kuralı: anlatıcı yalnızca "yasaklıyı sesle algıla" açıkken, tahminci her zaman dinler (hedef + tanık) */
+        const mayHear = V && V.phase === 'turn' && V.cur && V.cur.running && V.settings.voice && (V.role === 'guesser' || (V.role === 'describer' && V.settings.tabooVoice));
+        if (!mayHear) continue;
+        const g = Lvl.gate();                                  // yakın ses mi? uzaktakini ele
+        if (!g.pass) { if (el) el.textContent = g.why === 'far' ? '🔇 uzaktan gelen ses elendi' : '🔇 ses çok zayıf'; continue; }
+        send({ t: 'heard', text: a.transcript, final: res.isFinal, conf: a.confidence || 0, key: Voice.sid + ':' + i, lv: g.rel, cal: g.cal ? 1 : 0, q: (g.clip || 0) >= 2 ? 0 : 1 });
       }
     };
-    r.onerror = e => { if (e.error === 'not-allowed' || e.error === 'service-not-allowed') { Voice.on = false; Voice.err = 'Mikrofon izni verilmedi. Tuşlarla oynayabilirsiniz.'; render(); } };
+    r.onerror = e => {
+      if (e.error === 'audio-capture' && Lvl.state === 'on') { Lvl.cfg.gate = false; Lvl.saveCfg(); Lvl.fail('Mikrofon çakışması: seviye koruması kapatıldı. Ayarlardan tekrar açabilirsin.'); } if (e.error === 'not-allowed' || e.error === 'service-not-allowed') { Voice.on = false; Voice.err = 'Mikrofon izni verilmedi. Tuşlarla oynayabilirsiniz.'; render(); } };
     r.onend = () => { if (Voice.on) setTimeout(() => { try { r.start(); } catch (e) { try { Voice.boot(); } catch (_) {} } }, 300); };
     try { r.start(); } catch (e) {}
   },
-  stop() { Voice.on = false; try { Voice.rec && Voice.rec.abort(); } catch (e) {} Voice.rec = null; }
+  stop() { Lvl.state === 'on' && Lvl.stop(); Voice.on = false; try { Voice.rec && Voice.rec.abort(); } catch (e) {} Voice.rec = null; }
 };
 
 /* ---------- durum alma ---------- */
@@ -997,7 +1110,124 @@ function onState(v) {
 }
 
 /* Güvenilirlik: telefon kilitlenip/sekme değişince tarayıcı dinlemeyi durdurur; geri dönünce yeniden başlat */
-document.addEventListener('visibilitychange', () => { if (!document.hidden && Voice.on) { try { Voice.boot(); } catch (e) {} } });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && Voice.on) { try { Voice.boot(); } catch (e) {} try { Lvl.ac && Lvl.ac.state === 'suspended' && Lvl.ac.resume(); } catch (e) {} } });
+</script>
+<script>
+/* ===== audio.js ===== */
+/* =====================================================================
+   audio.js — SES SEVİYESİ KATMANI (Lvl)
+   Amaç: "kim konuştu?" sorusunu konuşmacı tanıma ile değil, YAKINLIK ile çöz.
+   - Mikrofon akışı BİR KEZ açılır (Voice.start), ses tanıma yeniden başlasa da kapanmaz.
+   - Her 50 ms'de ses seviyesi (dB) + konuşma bandı oranı ölçülür.
+   - Arka plan gürültü tabanı kayan pencerede (konuşma dışı kareler) izlenir.
+   - 3 sn kalibrasyon → kişinin "yakından normal konuşma" referansı.
+   - gate(): bir tanıma sonucu, bu telefonun sahibinin yakın sesi mi? (değilse elenir)
+   - rel: referansa göre dB farkı → host, iki telefonu bununla kıyaslar.
+   Hata olursa (mikrofon çakışması vb.) katman kendini kapatır, oyun normal devam eder.
+   ===================================================================== */
+const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const LVL = { FRAME: 50, SNR: 8, BAND: 0.45, WIN: 2200, KEEP: 12000, MODE_OFF: { hand: 0, table: -7 }, TABLE_TOL: 4 };
+const pct = (arr, p) => { if (!arr.length) return NaN; const s = arr.slice().sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.max(0, Math.round((s.length - 1) * p)))]; };
+
+const Lvl = {
+  /* kullanıcı ayarları (cihaza özel): gate=koruma açık, ctx=hand|table, tol=hassasiyet (dB, küçük=sıkı) */
+  cfg: Object.assign({ gate: !IS_IOS, ctx: 'hand', tol: 12 }, LS.get('muk_lvl_cfg') || {}),
+  cal: LS.get('muk_cal') || null,
+  state: 'off', err: '', ac: null, an: null, stream: null, tdb: null, fdb: null, tm: null,
+  frames: [], noise: -65, noiseInit: false, nt: 0, cur: -90, onFrame: null,
+
+  saveCfg() { LS.set('muk_lvl_cfg', Lvl.cfg); },
+  set(k, v) { Lvl.cfg[k] = v; Lvl.saveCfg(); if (k === 'gate') { if (v && Voice.on) Lvl.start(); else if (!v) Lvl.stop(); } },
+  ready() { return Lvl.state === 'on' && Lvl.cfg.gate && !!Lvl.cal; },
+
+  /* ---- akış (tek sefer açılır) ---- */
+  async start() {
+    if (Lvl.state === 'on' || Lvl.state === 'starting') return;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { Lvl.fail('Bu tarayıcıda ses seviyesi ölçülemiyor.'); return; }
+    Lvl.state = 'starting'; Lvl.err = '';
+    try {
+      /* AGC/gürültü bastırma kapalı: yoksa uzak-yakın farkı yok olur */
+      Lvl.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+      const AC2 = window.AudioContext || window.webkitAudioContext; Lvl.ac = new AC2();
+      const src = Lvl.ac.createMediaStreamSource(Lvl.stream); Lvl.an = Lvl.ac.createAnalyser();
+      Lvl.an.fftSize = 1024; Lvl.an.smoothingTimeConstant = 0; src.connect(Lvl.an);   // hoparlöre BAĞLANMAZ
+      Lvl.tdb = new Float32Array(Lvl.an.fftSize); Lvl.fdb = new Float32Array(Lvl.an.frequencyBinCount);
+      Lvl.stream.getAudioTracks().forEach(t => t.addEventListener('ended', () => Lvl.fail('Mikrofon akışı kesildi; seviye koruması kapatıldı.')));
+      Lvl.state = 'on'; Lvl.tm = setInterval(Lvl.sample, LVL.FRAME);
+    } catch (e) { Lvl.fail('Ses seviyesi ölçülemedi (' + (e && e.name || 'hata') + '). Koruma devre dışı, oyun normal sürer.'); }
+  },
+  stop() {
+    clearInterval(Lvl.tm); Lvl.tm = null;
+    try { Lvl.stream && Lvl.stream.getTracks().forEach(t => t.stop()); } catch (e) {}
+    try { Lvl.ac && Lvl.ac.close(); } catch (e) {}
+    Lvl.stream = Lvl.ac = Lvl.an = null; Lvl.state = 'off'; Lvl.frames = [];
+  },
+  fail(msg) { Lvl.stop(); Lvl.state = 'err'; Lvl.err = msg; try { typeof alert0 === 'function' && alert0(msg, 'warn'); } catch (e) {} },
+
+  /* ---- örnekleme ---- */
+  sample() {
+    const an = Lvl.an; if (!an) return;
+    an.getFloatTimeDomainData(Lvl.tdb); const a = Lvl.tdb; let s = 0, pk = 0;
+    for (let i = 0; i < a.length; i++) { const x = a[i], ax = x < 0 ? -x : x; s += x * x; if (ax > pk) pk = ax; }
+    const db = 20 * Math.log10(Math.sqrt(s / a.length) + 1e-9);
+    an.getFloatFrequencyData(Lvl.fdb); const bw = Lvl.ac.sampleRate / an.fftSize; let band = 0, tot = 0;
+    for (let i = 1; i < Lvl.fdb.length; i++) { const f = i * bw; if (f < 80 || f > 8000) continue; const p = Math.pow(10, Lvl.fdb[i] / 10); tot += p; if (f >= 300 && f <= 3400) band += p; }
+    Lvl.push({ t: Date.now(), db, ratio: tot > 0 ? band / tot : 0, clip: pk >= 0.98 });
+  },
+  push(f) {   // test edilebilsin diye ayrı
+    Lvl.cur = f.db; Lvl.frames.push(f);
+    while (Lvl.frames.length && f.t - Lvl.frames[0].t > LVL.KEEP) Lvl.frames.shift();
+    if (f.t - Lvl.nt >= 500) { Lvl.nt = f.t; Lvl.updNoise(); }
+    Lvl.onFrame && Lvl.onFrame(f);
+  },
+  voiced(f, noise) { return f.db > (noise == null ? Lvl.noise : noise) + LVL.SNR && (f.ratio >= LVL.BAND || f.clip); },
+
+  /* ---- uyarlanabilir gürültü tabanı: konuşma/patlama kareleri dışarıda, en sessiz %20 ---- */
+  updNoise() {
+    const calm = Lvl.frames.filter(f => !f.clip && !Lvl.voiced(f)).map(f => f.db);
+    if (calm.length < 20) return;
+    const target = Math.max(-90, Math.min(-35, pct(calm, 0.2)));
+    if (!Lvl.noiseInit) { Lvl.noise = target; Lvl.noiseInit = true; return; }
+    Lvl.noise = target > Lvl.noise ? Math.min(target, Lvl.noise + 1.5) : Lvl.noise * 0.8 + target * 0.2;   // yükselirken yavaş (konuşma tabanı kaldırmasın)
+  },
+
+  /* ---- eşik ---- */
+  refAdj() { const c = Lvl.cal; return c.ref + (LVL.MODE_OFF[Lvl.cfg.ctx] - LVL.MODE_OFF[c.mode || 'hand']); },
+  tolNow() { return Lvl.cfg.tol + (Lvl.cfg.ctx === 'table' ? LVL.TABLE_TOL : 0); },
+  thr() { const floor = Lvl.noise + LVL.SNR + 2; return Lvl.cal ? Math.max(Lvl.refAdj() - Lvl.tolNow(), floor) : floor; },
+  win(ms, now) {
+    const t = (now || Date.now()) - (ms || LVL.WIN), v = Lvl.frames.filter(f => f.t >= t && Lvl.voiced(f)), dbs = v.map(f => f.db);
+    return { n: v.length, db: v.length >= 3 ? pct(dbs, 0.75) : (v.length ? Math.max.apply(null, dbs) : -120), clip: v.filter(f => f.clip).length };
+  },
+  /* bir tanıma sonucu bu telefonun sahibinin yakın sesi mi? */
+  gate(now) {
+    if (!Lvl.cfg.gate || Lvl.state !== 'on') return { pass: true, na: true, cal: false, rel: null };
+    const w = Lvl.win(LVL.WIN, now), th = Lvl.thr(), cal = !!Lvl.cal;
+    if (w.n < 3) return { pass: false, why: 'quiet', db: w.db, thr: th, cal, rel: null };
+    return { pass: w.db >= th, why: w.db >= th ? '' : 'far', db: w.db, thr: th, cal, rel: cal ? Math.round((w.db - Lvl.refAdj()) * 10) / 10 : null, clip: w.clip };
+  },
+
+  /* ---- kalibrasyon: saf hesap (test edilebilir) ---- */
+  calcCal(frames, noiseHint) {
+    const dbs = frames.map(f => f.db), base = noiseHint != null ? noiseHint : pct(dbs, 0.1);
+    const v = frames.filter(f => f.db > base + LVL.SNR && (f.ratio >= LVL.BAND || f.clip));
+    if (v.length < 12) return { ok: false, why: 'Ses çok zayıf ya da yok. Telefona daha yakın, net konuş.' };
+    const ref = pct(v.map(f => f.db), 0.75), warn = [];
+    if (v.filter(f => f.clip).length / v.length > 0.25) warn.push('Ses çok yüksek geldi (kırpılma); telefonu biraz uzaklaştır.');
+    if (ref - base < 12) warn.push('Ortam gürültülü; sonuç güvenilir olmayabilir.');
+    return { ok: true, ref: Math.round(ref * 10) / 10, noise: Math.round(base * 10) / 10, warn };
+  },
+  async calibrate(ms, onTick) {
+    await Lvl.start(); if (Lvl.state !== 'on') return { ok: false, why: Lvl.err || 'Mikrofon açılamadı.' };
+    ms = ms || 3000; const t0 = Date.now();
+    await new Promise(r => { const iv = setInterval(() => { const el = Date.now() - t0; onTick && onTick(Math.min(1, el / ms), Lvl.cur); if (el >= ms) { clearInterval(iv); r(); } }, 80); });
+    const r = Lvl.calcCal(Lvl.frames.filter(f => f.t >= t0), Lvl.noiseInit ? Lvl.noise : null);
+    if (r.ok) { Lvl.cal = { ref: r.ref, mode: Lvl.cfg.ctx, noise: r.noise, at: Date.now() }; LS.set('muk_cal', Lvl.cal); }
+    return r;
+  }
+};
+/* Host'a "bu cihaz ölçülmüş" bilgisi (iki telefon karşılaştırması için) */
+setInterval(() => { try { if (Lvl.ready() && typeof V !== 'undefined' && V && typeof send === 'function') send({ t: 'cal' }); } catch (e) {} }, 3000);
 </script>
 <script>
 /* ===== fx.js ===== */
@@ -1020,10 +1250,10 @@ function screenFx(kind) { $fx.className = ''; void $fx.offsetWidth; $fx.classNam
 
 /* Üstten kayan bildirim + ekran efekti + mikrofon çubuğu vurgusu */
 let flT = null;
-const FLASH_TXT = { ok: '✔ DOĞRU', taboo: '✖ YASAKLI!', pass: '⏭ PAS', undo: '↩ GERİ ALINDI' };
+const FLASH_TXT = { ok: '✔ DOĞRU', taboo: '✖ YASAKLI!', pass: '⏭ PAS', undo: '↩ GERİ ALINDI', amb: '❔ SAYILMADI' };
 function showFlash(f) {
   const txt = FLASH_TXT[f.kind] || '';
-  let sub = f.kind === 'ok' ? f.word : (f.kind === 'taboo' ? (f.word ? 'söylenen: ' + f.word : '') : '');
+  let sub = f.kind === 'amb' ? f.word : f.kind === 'ok' ? f.word : (f.kind === 'taboo' ? (f.word ? 'söylenen: ' + f.word : '') : '');
   if (f.src === 'voice') sub += (sub ? ' · ' : '') + '🎤 sesle algılandı';
   $fl.className = 'show ' + f.kind; $fl.innerHTML = esc(txt) + (sub ? '<small>' + esc(sub) + '</small>' : '');
   screenFx(f.kind);
@@ -1037,7 +1267,7 @@ function alert0(msg, kind) { $fl.className = 'show ' + (kind || 'note'); $fl.tex
 /* ---------- Uygulama içi onay penceresi + bilgi sayfası (alert/confirm yerine) ---------- */
 const $md = document.getElementById('modal'); let mdCb = null;
 const MOON = '<svg class="mo"><use href="#i-moon"/></svg>';
-function closeModal() { $md.classList.remove('show'); $md.innerHTML = ''; mdCb = null; }
+function closeModal() { clearInterval(calIv); if (!Voice.on && Lvl.state === 'on') Lvl.stop(); $md.classList.remove('show'); $md.innerHTML = ''; mdCb = null; }
 function askConfirm(title, msg, onOk, okLabel, okCls) {
   mdCb = onOk;
   $md.innerHTML = `<div class="sheet"><h3>${MOON}${esc(title)}</h3><p>${esc(msg)}</p><div class="row"><button class="btn ghost" data-m="no">Vazgeç</button><button class="btn ${okCls || 'pri'}" data-m="yes">${esc(okLabel || 'Tamam')}</button></div></div>`;
@@ -1048,6 +1278,51 @@ function showHelp() {
   $md.innerHTML = `<div class="sheet"><h3>${MOON}Nasıl oynanır?</h3><ol><li><b>Oda kur</b> ya da kodla katıl; herkes bir takım seçer (A / B). İsteyen <b>Hakem</b> olur.</li><li><b>Anlatıcı</b> kartı görür; hedef kelimeyi <b>yasaklı kelimeleri söylemeden</b> anlatır.</li><li><b>Tahminci</b> kelimeyi yüksek sesle söyler; mikrofon açıksa oyun otomatik algılar.</li><li>Yasaklı söylenirse ceza, <b>Pas</b> hakkı sınırlıdır; yanlış algılamada <b>Geri Al</b> kullan.</li><li>Süre dolunca takımlar sırayla değişir; hedef puana ilk ulaşan kazanır.</li></ol><button class="btn pri" data-m="no">Anladım</button></div>`;
   $md.classList.add('show');
 }
+/* ---------- Mikrofon ayar sayfası (elde/masada, hassasiyet, 3 sn ölçüm) ---------- */
+let calIv = null;
+const dbPct = d => Math.max(0, Math.min(100, Math.round((d + 80) / 70 * 100)));
+function calChips(k, vals, cur, fmt) { return '<div class="chips">' + vals.map(x => `<span class="chip ${cur === x ? 'on' : ''}" data-c="${k}:${x}">${fmt(x)}</span>`).join('') + '</div>'; }
+function showCal(msg) {
+  const c = Lvl.cfg, cal = Lvl.cal;
+  mdCb = null; clearInterval(calIv);
+  $md.innerHTML = `<div class="sheet"><h3>🎚️ Mikrofon ayarı</h3>
+  <p class="hint">Amaç: yalnızca <b>kendi telefonuna yakın</b> konuşan sesi saymak. Odadaki diğer kişinin sesi uzak/zayıf kalır ve elenir.</p>
+  <div><small>Ses seviyesi koruması</small>${calChips('gate', [true, false], c.gate, x => x ? 'Açık' : 'Kapalı')}</div>
+  <div><small>Telefonu nasıl tutuyorsun?</small>${calChips('ctx', ['hand', 'table'], c.ctx, x => x === 'hand' ? '🤳 Elde' : '🪑 Masada')}</div>
+  <div><small>Hassasiyet</small>${calChips('tol', [8, 12, 16], c.tol, x => x === 8 ? 'Sıkı' : x === 12 ? 'Normal' : 'Esnek')}</div>
+  <div class="lvl"><i id="lvbar"></i></div><small id="lvtxt" class="hint"></small>
+  <small class="hint">${cal ? 'Son ölçüm: referans ' + cal.ref + ' dB (' + (cal.mode === 'hand' ? 'elde' : 'masada') + ')' : 'Henüz ölçüm yok — aşağıdaki düğmeyle ölç.'}${Lvl.cfg.ctx !== (cal && cal.mode) && cal ? ' · Konum değişti, yeniden ölçmen önerilir.' : ''}</small>
+  <button class="btn pri" id="calgo" data-c="go" ${c.gate ? '' : 'disabled'}>🎤 3 sn ölç — normal sesinle konuş</button>
+  <p class="hint" id="calmsg">${msg || (IS_IOS ? 'iPhone\'da mikrofon çakışabilir; sorun çıkarsa koruma kendiliğinden kapanır.' : '')}</p>
+  <button class="btn ghost" data-m="no">Kapat</button></div>`;
+  $md.classList.add('show');
+  if (c.gate && Lvl.state !== 'on') Lvl.start();
+  calIv = setInterval(() => {
+    const b = document.getElementById('lvbar'), t = document.getElementById('lvtxt'); if (!b) { clearInterval(calIv); return; }
+    if (Lvl.state !== 'on') { t.textContent = c.gate ? (Lvl.state === 'err' ? Lvl.err : 'Mikrofon açılıyor…') : 'Koruma kapalı.'; b.style.width = '0%'; return; }
+    b.style.width = dbPct(Lvl.cur) + '%'; b.className = Lvl.cur >= Lvl.thr() ? 'hot' : '';
+    t.textContent = 'Ortam ' + Math.round(Lvl.noise) + ' dB · Eşik ' + Math.round(Lvl.thr()) + ' dB · Şu an ' + Math.round(Lvl.cur) + ' dB';
+  }, 100);
+}
+async function runCal() {
+  const btn = document.getElementById('calgo'), msg = document.getElementById('calmsg');
+  if (btn) btn.disabled = true; if (msg) msg.textContent = 'Şimdi normal sesinle konuş…';
+  const r = await Lvl.calibrate(3000, p => { if (btn) btn.textContent = '🎤 Ölçülüyor… %' + Math.round(p * 100); });
+  showCal(r.ok ? '✔ Ölçüldü: referans ' + r.ref + ' dB.' + (r.warn.length ? ' ' + r.warn.join(' ') : '') : '✖ ' + r.why);
+}
+/* Oyun içinde tek dokunuşla hızlı yeniden ölçüm */
+async function quickCal() {
+  if (!Lvl.cfg.gate) { alert0('Önce ses seviyesi korumasını aç.', 'warn'); return; }
+  alert0('3 sn normal sesinle konuş…'); const r = await Lvl.calibrate(3000);
+  alert0(r.ok ? 'Ölçüldü: ' + r.ref + ' dB' + (r.warn.length ? ' (uyarı var)' : '') : r.why, r.ok ? 'note' : 'warn');
+}
+$md.addEventListener('click', e => {
+  const x = e.target.closest('[data-c]'); if (!x) return;
+  const [k, v] = x.dataset.c.split(':');
+  if (k === 'go') { runCal(); return; }
+  if (k === 'gate') Lvl.set('gate', v === 'true'); else if (k === 'ctx') Lvl.set('ctx', v); else if (k === 'tol') Lvl.set('tol', +v);
+  showCal();
+});
 $md.addEventListener('click', e => { const m = e.target.closest('[data-m]'); if (m) { const cb = m.dataset.m === 'yes' ? mdCb : null; closeModal(); if (cb) cb(); } else if (e.target === $md) closeModal(); });
 
 /* Mikrofon göstergesi: konuşma algılanınca çubuklar hızlanır, eşleşmede renk alır */
@@ -1129,7 +1404,7 @@ function micViz() {
   return `<button class="mv ${cls}" id="mv" data-a="mic"><span class="ic">🎤</span><span class="bars"><i></i><i></i><i></i><i></i><i></i></span><span class="tx" id="heard">${txt}</span></button>`;
 }
 function menuBtn() {
-  return `<details class="menu" data-d="menu" ${UI.open.menu ? 'open' : ''}><summary>⋯</summary><div class="pop"><button class="btn sm ghost" data-a="help">❓ Nasıl oynanır?</button><button class="btn sm ghost" data-a="snd">${SND.on ? '🔊 Ses ve titreşim: açık' : '🔇 Ses ve titreşim: kapalı'}</button><button class="btn sm ghost" data-a="leave">⬅ Odadan çık</button>${V.isHost && V.phase !== 'lobby' ? '<button class="btn sm ghost" data-a="tolobby">🏁 Oyunu bitir</button>' : ''}</div></details>`;
+  return `<details class="menu" data-d="menu" ${UI.open.menu ? 'open' : ''}><summary>⋯</summary><div class="pop"><button class="btn sm ghost" data-a="help">❓ Nasıl oynanır?</button><button class="btn sm ghost" data-a="calsheet">🎚️ Mikrofon ayarı</button><button class="btn sm ghost" data-a="quickcal">🔁 Hızlı yeniden ölç</button><button class="btn sm ghost" data-a="snd">${SND.on ? '🔊 Ses ve titreşim: açık' : '🔇 Ses ve titreşim: kapalı'}</button><button class="btn sm ghost" data-a="leave">⬅ Odadan çık</button>${V.isHost && V.phase !== 'lobby' ? '<button class="btn sm ghost" data-a="tolobby">🏁 Oyunu bitir</button>' : ''}</div></details>`;
 }
 const roleBadge = r => ({ describer: '🎙️ Anlatıcı', guesser: '🧠 Tahminci', referee: '⚖️ Hakem', opponent: '👀 Rakip takım' }[r]);
 function acc(name, title, inner) { return `<details class="acc" data-d="${name}" ${UI.open[name] ? 'open' : ''}><summary>${title}</summary><div class="accb">${inner}</div></details>`; }
@@ -1160,6 +1435,9 @@ function viewLobby() {
     <div><small>Yasaklı cezası</small>${chipsOpts('tabooPenalty', [0, 1, 2], s.tabooPenalty, x => x ? '−' + x + ' puan' : 'Ceza yok')}</div>
     <div><small>Rakip takım kartı görsün mü?</small>${chipsOpts('oppSee', [false, true], s.oppSee, x => x ? 'Evet (hakem gibi)' : 'Hayır (sadece hakem)')}</div>
     <div><small>Sesle otomatik algılama</small>${chipsOpts('voice', [true, false], s.voice, x => x ? 'Açık' : 'Kapalı (tuşlar)')}</div>
+    <div><small>Yasaklıyı sesle algıla (tahminci yanlışlıkla söylerse anlatıcıya ceza yazılmasın)</small>${chipsOpts('tabooVoice', [true, false], s.tabooVoice, x => x ? 'Açık' : 'Yalnızca tuş / hakem')}</div>
+    <div><small>İki telefon karşılaştırması (sesi yüksek duyan konuşmacıdır)</small>${chipsOpts('arb', [true, false], s.arb, x => x ? 'Açık' : 'Kapalı')}</div>
+    ${s.arb ? `<div><small>Çakışma penceresi</small>${chipsOpts('arbMs', [250, 400, 600], s.arbMs, x => x + ' ms')}<div class="sp"></div><small>Belirsizlik payı (bundan yakın farklar "belirsiz" sayılır)</small>${chipsOpts('arbDb', [2, 3, 5], s.arbDb, x => x + ' dB')}</div>` : ''}
     <div><small>Kategoriler (${V.total} kart${V.fresh != null ? ' · ' + V.fresh + ' hiç oynanmamış' : ''})</small><div class="chips">${V.cats.map(c => `<span class="chip ${s.cats.includes(c) ? 'on' : ''}" data-a="set" data-k="cat" data-v="${esc(c)}">${esc(c)}</span>`).join('')}</div></div></div>`;
   const words = `<input type="text" id="cw" maxlength="30" placeholder="Hedef kelime"><input type="text" id="ct" maxlength="120" placeholder="Yasaklılar, virgülle (en çok 6)"><button class="btn" data-a="addword">➕ Kelimeyi ekle</button><div class="orn">${ST}</div><label>TOPLU EKLE (her satıra bir kelime)</label><textarea id="bw" placeholder="Telefon: ekran, arama, mesaj&#10;Kitap: sayfa, yazar, okumak"></textarea><p class="hint">Biçim: <b>hedef: yasak1, yasak2, yasak3</b> — en çok 300 satır. Aynı kelimeler atlanır.</p><button class="btn" data-a="addwords">📥 Listeyi ekle</button>${H && V.customCount ? '<button class="btn sm ghost" data-a="clearwords">Özel kelimeleri temizle</button>' : ''}${H ? '<button class="btn sm ghost" data-a="resethist">🔄 Oynanan kelime geçmişini sıfırla</button>' : ''}`;
   return `<div class="screen"><div class="grow">${topbar()}${banner()}
@@ -1168,6 +1446,7 @@ function viewLobby() {
   ${(cnt[0] < 2 || cnt[1] < 2) ? '<p class="mut" style="font-size:13px">Önerilen: her takımda en az 2 kişi (anlatıcı + tahminci). Hakem isteğe bağlıdır.</p>' : ''}
   <div class="roles"><div class="rl"><b>🎙️</b>Anlatıcı<br>kartı görür</div><div class="rl"><b>🧠</b>Tahminci<br>kelimeyi bilir</div><div class="rl"><b>⚖️</b>Hakem<br>kartı izler</div></div>
   ${micViz()}
+  <button class="btn sm" data-a="calsheet">🎚️ Mikrofon ayarı ${Lvl.cal ? '· ölçüldü ✔' : '· ölç'}</button>
   ${acc('set', '⚙️ Oyun ayarları' + (H ? '' : ' <small>(host değiştirir)</small>'), settings)}
   ${acc('words', '✍️ Özel kelime ekle <small>(' + V.customCount + ')</small>', words)}</div>
   <div class="dock">${H ? `<button class="btn pri big" data-a="start" ${ready ? '' : 'disabled'}>▶ Oyunu Başlat</button>${ready ? '' : '<p class="mut ctr" style="font-size:13px">Her takımda en az 1 bağlı oyuncu olmalı.</p>'}` : '<div class="pill" style="justify-content:center"><i class="dot warn"></i>Host oyunu başlatınca ekran değişecek</div>'}<button class="btn sm ghost" data-a="leave">⬅ Odadan çık</button></div></div>`;
@@ -1202,8 +1481,16 @@ function viewTurn() {
   return `<div class="screen"><div class="grow">${banner()}${scoreBar()}<div class="rolerow"><span class="role">${roleBadge(role)} · ${esc(V.teamNames[c.team])}</span>${menuBtn()}</div>${body}${micViz()}</div>${dock ? `<div class="dock">${dock}</div>` : ''}</div>`;
 }
 function wordChips(log) {
-  const ic = { ok: '✔', taboo: '✖', pass: '⏭' };
+  const ic = { ok: '✔', taboo: '✖', pass: '⏭', void: '⊘' };
   return `<div class="wl">${log.length ? log.map(e => `<span class="w ${e.r}">${ic[e.r]} ${esc(e.w)}${e.d ? ' (' + (e.d > 0 ? '+' : '') + e.d + ')' : ''}</span>`).join('') : '<small>Bu turda kart oynanmadı.</small>'}</div>`;
+}
+/* Tur sonu olay düzenleme şeridi: hata varsa tek dokunuşla düzelt */
+function editStrip(s, can) {
+  if (!can) return wordChips(s.log);
+  if (!s.log.length) return '<small>Bu turda kart oynanmadı.</small>';
+  const ic = { ok: '✔', taboo: '✖', pass: '⏭', void: '⊘' }, nm = { ok: 'Doğru', taboo: 'Yasaklı', pass: 'Pas', void: 'İptal' };
+  const sc = s.log.filter(e => e.sus).length;
+  return `${sc ? `<div class="banner" style="margin-bottom:8px;background:rgba(255,145,77,.16);border-color:var(--warn)">❔ ${sc} şüpheli olay var — aşağıdan karar ver.</div>` : ''}<p class="hint" style="margin-bottom:8px">Yanlış algılanan olayı düzelt; puan anında güncellenir. Bu liste yeni tur başlayana kadar açık kalır.</p><div class="evs">${s.log.map(e => `<div class="ev ${e.r}"><div class="evw"><b>${esc(e.w)}</b><small>${e.sus ? '❔ şüpheli (' + (e.alt === 'ok' ? 'doğru' : 'yasaklı') + '?)' : nm[e.r]}${e.d ? ' (' + (e.d > 0 ? '+' : '') + e.d + ')' : ''}${e.src === 'voice' ? ' · 🎤' : ''}${e.ed ? ' · düzenlendi' : ''}</small></div><div class="seg">${['ok', 'taboo', 'pass', 'void'].map(k => `<button class="${e.r === k ? 'on ' : ''}${k}" data-a="ev" data-i="${e.i}" data-v="${k}" title="${nm[k]}">${ic[k]}</button>`).join('')}</div></div>`).join('')}</div>`;
 }
 function teamCards(win) { return `<div class="sc2">${[0, 1].map(t => `<div class="scard t${t} ${win === t ? 'win' : ''}"><small>${esc(V.teamNames[t])}</small><b>${V.scores[t]}</b></div>`).join('')}</div>`; }
 function vsBar() { let a = Math.max(0, V.scores[0]), b = Math.max(0, V.scores[1]); if (a + b === 0) { a = 1; b = 1; } const s = a + b; return `<div class="vs"><i style="width:${a / s * 100}%"></i><i style="width:${b / s * 100}%"></i></div>`; }
@@ -1213,7 +1500,7 @@ function viewSummary() {
   <div class="ctr"><small>${esc(V.teamNames[s.team])} · Tur özeti</small></div>
   <div class="card pts ${s.pts > 0 ? 'up' : s.pts < 0 ? 'dn' : ''}"><small>Tur puanı</small><b>${s.pts > 0 ? '+' : ''}${s.pts}</b><p class="mut" style="font-size:14px">Anlatıcı: ${esc(nameOf(s.describer))} · ✔ ${s.n.ok} · ✖ ${s.n.taboo} · ⏭ ${s.n.pass}</p></div>
   ${teamCards(lead)}${vsBar()}
-  <div class="card"><h2 style="margin-bottom:10px;font-size:17px">Oynanan kelimeler</h2>${wordChips(s.log)}</div></div>
+  <div class="card"><h2 style="margin-bottom:10px;font-size:17px">Oynanan kelimeler</h2>${editStrip(s, V.isHost || V.me === s.describer || V.role === 'referee')}</div></div>
   <div class="dock">${H ? `<button class="btn pri big" data-a="next">${s.final ? '🏆 Sonucu gör' : '▶ Sonraki tur'}</button>` : '<div class="pill" style="justify-content:center"><i class="dot warn"></i>Host veya anlatıcı devam ettirecek</div>'}</div></div>`;
 }
 function viewEnd() {
@@ -1258,6 +1545,9 @@ $app.addEventListener('click', e => {
     case 'join': { const c = val('cd4').toUpperCase(); if (!ME.name) { alert0('Önce adını yaz.', 'warn'); break; } if (c.length !== 4) { alert0('Oda kodu 4 harf olmalı.', 'warn'); break; } startClient(c); break; }
     case 'rejoin': { const l = LS.get('tabu_last'); if (!ME.name) { alert0('Önce adını yaz.', 'warn'); break; } if (l && l.code) startClient(l.code); break; }
     case 'help': showHelp(); break;
+    case 'calsheet': showCal(); break;
+    case 'quickcal': quickCal(); break;
+    case 'ev': send({ t: 'editEvent', i: +el.dataset.i, to: v }); break;
     case 'snd': SND.set(!SND.on); alert0(SND.on ? 'Ses açıldı.' : 'Ses kapatıldı.'); UI.html = ''; render(); break;
     case 'share': { const u = joinUrl(), t = 'muK Kelime Bilme Oyunu — oda kodu ' + V.code; if (navigator.share) navigator.share({ title: 'muK Kelime Bilme Oyunu', text: t, url: u }).catch(() => {}); else { try { navigator.clipboard.writeText(t + ' ' + u); alert0('Davet bağlantısı kopyalandı.'); } catch (e2) { alert0(u); } } break; }
     case 'team': send({ t: 'team', v: +v }); break;
