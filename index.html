@@ -1063,7 +1063,7 @@ const Voice = {
   supported: !!SR, on: false, rec: null, sid: 0, err: '', last: '',
   start() {
     if (!SR) { Voice.err = 'Bu tarayıcı ses tanımayı desteklemiyor. Tuşlarla oynayın.'; render(); return; }
-    Voice.on = true; Voice.err = ''; Voice.boot(); render();
+    Voice.on = true; Voice.err = ''; Voice.off = false; Voice.boot(); render();
     if (Lvl.cfg.gate) setTimeout(() => Lvl.start(), 600);   // seviye akışı tek sefer, tanıma başladıktan sonra
   },
   boot() {
@@ -1087,6 +1087,8 @@ const Voice = {
     r.onend = () => { if (Voice.on) setTimeout(() => { try { r.start(); } catch (e) { try { Voice.boot(); } catch (_) {} } }, 300); };
     try { r.start(); } catch (e) {}
   },
+  /* Ses ayarı açıksa ilk dokunuşta mikrofonu kendiliğinden aç (kullanıcı elle kapattıysa dokunma) */
+  auto() { if (V && V.settings && V.settings.voice && Voice.supported && !Voice.on && !Voice.err && !Voice.off) Voice.start(); },
   stop() { Lvl.state === 'on' && Lvl.stop(); Voice.on = false; try { Voice.rec && Voice.rec.abort(); } catch (e) {} Voice.rec = null; }
 };
 
@@ -1106,10 +1108,12 @@ function onState(v) {
     else if (b.n && !b.dup && !b.bad) alert0(b.n + ' kelime eklendi.');
     else alert0(b.n + ' eklendi' + (b.dup ? ', ' + b.dup + ' zaten var' : '') + (b.bad ? ', ' + b.bad + ' geçersiz satır' : '') + '.', b.n ? 'note' : 'warn');
   }
+  if ((v.phase === 'prep' || v.phase === 'turn') && lastPhaseSeen !== v.phase) { try { Voice.auto(); } catch (e) {} }
   lastPhaseSeen = v.phase; render();
 }
 
 /* Güvenilirlik: telefon kilitlenip/sekme değişince tarayıcı dinlemeyi durdurur; geri dönünce yeniden başlat */
+document.addEventListener('pointerdown', () => { try { Voice.auto(); } catch (e) {} });
 document.addEventListener('visibilitychange', () => { if (!document.hidden && Voice.on) { try { Voice.boot(); } catch (e) {} try { Lvl.ac && Lvl.ac.state === 'suspended' && Lvl.ac.resume(); } catch (e) {} } });
 </script>
 <script>
@@ -1131,7 +1135,7 @@ const pct = (arr, p) => { if (!arr.length) return NaN; const s = arr.slice().sor
 
 const Lvl = {
   /* kullanıcı ayarları (cihaza özel): gate=koruma açık, ctx=hand|table, tol=hassasiyet (dB, küçük=sıkı) */
-  cfg: Object.assign({ gate: !IS_IOS, ctx: 'hand', tol: 12 }, LS.get('muk_lvl_cfg') || {}),
+  cfg: Object.assign({ gate: false, ctx: 'hand', tol: 12 }, LS.get('muk_lvl_cfg') || {}),
   cal: LS.get('muk_cal') || null,
   state: 'off', err: '', ac: null, an: null, stream: null, tdb: null, fdb: null, tm: null,
   frames: [], noise: -65, noiseInit: false, nt: 0, cur: -90, onFrame: null,
@@ -1201,7 +1205,7 @@ const Lvl = {
   },
   /* bir tanıma sonucu bu telefonun sahibinin yakın sesi mi? */
   gate(now) {
-    if (!Lvl.cfg.gate || Lvl.state !== 'on') return { pass: true, na: true, cal: false, rel: null };
+    if (!Lvl.cfg.gate || Lvl.state !== 'on' || !Lvl.cal) return { pass: true, na: true, cal: false, rel: null };   // ölçüm yoksa elemez (sessizce yutmaz)
     const w = Lvl.win(LVL.WIN, now), th = Lvl.thr(), cal = !!Lvl.cal;
     if (w.n < 3) return { pass: false, why: 'quiet', db: w.db, thr: th, cal, rel: null };
     return { pass: w.db >= th, why: w.db >= th ? '' : 'far', db: w.db, thr: th, cal, rel: cal ? Math.round((w.db - Lvl.refAdj()) * 10) / 10 : null, clip: w.clip };
@@ -1565,7 +1569,7 @@ $app.addEventListener('click', e => {
     case 'act': { const n = Date.now(); if (v !== 'undo' && n - lastAct < 250) break; lastAct = n; send({ t: 'act', k: v }); break; }
     case 'next': send({ t: 'next' }); break;
     case 'restart': send({ t: 'restart' }); break;
-    case 'mic': if (Voice.on) { Voice.stop(); render(); } else Voice.start(); break;
+    case 'mic': if (Voice.on) { Voice.off = true; Voice.stop(); render(); } else { Voice.off = false; Voice.start(); } break;
     case 'copy': { const u = joinUrl(); try { navigator.clipboard.writeText(u); alert0('Bağlantı kopyalandı.'); } catch (e2) { alert0(u); } break; }
     case 'leave': askConfirm('Odadan çıkılsın mı?', isHostMode() ? 'Host çıkarsa oda herkes için kapanır.' : 'İstersen aynı kodla tekrar katılabilirsin.', () => leaveRoom(), 'Çık', 'bad'); break;
     case 'tolobby': askConfirm('Oyun bitirilsin mi?', 'Herkes lobiye döner, skorlar sıfırlanır.', () => send({ t: 'restart' }), 'Bitir', 'gold'); break;
